@@ -443,6 +443,14 @@ const FORM = [
 const DEVICE = {};            // last values read from the RAPS (normalised)
 const ALARMS = {};            // ALARM_n -> HH:MM:SS as read from the RAPS
 const alarmCount = 24;
+const expected = {};          // values just written, to be confirmed by reading them back
+function checkExpected(k, got) {
+  if (!(k in expected)) return;
+  const want = expected[k]; delete expected[k];
+  if (want === got) { log('info', `Verified ${k} = ${got}`); return; }
+  const m = `${k} read back as "${got}" but "${want}" was sent. The RAPS may have saved a damaged value. Check config.cfg on the SD card.`;
+  log('err', m); showError(m);
+}
 
 function formValue(f) {       // '' when the new-value box is blank
   const v = $(f.el).value.trim();
@@ -572,12 +580,14 @@ function ingest(key, val) {
     let v = val;
     if (k === 'CALIBRATION' && /^(ON|OFF)$/i.test(v)) v = /^ON$/i.test(v) ? '1' : '0';
     DEVICE[k] = normalizeDevice(f, v);
+    checkExpected(k, DEVICE[k]);
     showCur(f, DEVICE[k]);
     onEdited();
   }
   const m = k.match(/^ALARM_(\d+)$/);
   if (m && +m[1] >= 1 && +m[1] <= alarmCount) {
     ALARMS[k] = val.trim();
+    checkExpected(k, ALARMS[k]);
     const c = $('alarmCur' + m[1]);
     c.textContent = ALARMS[k]; c.classList.remove('unread');
     alarmProgress(); updatePending();
@@ -631,12 +641,18 @@ const isConnected = () => !!(device && device.gatt && device.gatt.connected && t
 function termChars() { return ({ LF: '\n', CRLF: '\r\n', CR: '\r' })[$('term').value] || ''; }
 async function writeChunks(str) {
   const data = encoder.encode(str);
-  for (let i = 0; i < data.length; i += CHUNK) {
-    const chunk = data.slice(i, i + CHUNK);
-    if (txChar.properties.write && txChar.writeValueWithResponse) await txChar.writeValueWithResponse(chunk);
-    else if (txChar.writeValueWithoutResponse) await txChar.writeValueWithoutResponse(chunk);
-    else await txChar.writeValue(chunk);
-    if (i + CHUNK < data.length) await sleep(30);
+  const pieces = [];
+  for (let i = 0; i < data.length; i += CHUNK) pieces.push(data.slice(i, i + CHUNK));
+  // Several pieces are sent back-to-back without waiting for each acknowledgement, so they reach the RAPS in one burst
+  // (the RAPS polls for input now and then and must not catch a command half-way).
+  if (pieces.length > 1 && txChar.writeValueWithoutResponse && txChar.properties.writeWithoutResponse) {
+    await Promise.all(pieces.map(c => txChar.writeValueWithoutResponse(c)));
+    return;
+  }
+  for (const c of pieces) {
+    if (txChar.properties.write && txChar.writeValueWithResponse) await txChar.writeValueWithResponse(c);
+    else if (txChar.writeValueWithoutResponse) await txChar.writeValueWithoutResponse(c);
+    else await txChar.writeValue(c);
   }
 }
 function send(cmd, retry = false) {
@@ -647,9 +663,9 @@ function send(cmd, retry = false) {
 }
 // SET (other than RTC) and REBOOT end in a reboot, so they are not followed by a wait for a reply.
 const expectsReply = cmd => !(cmd === 'REBOOT' || (cmd.startsWith('SET ') && !cmd.startsWith('SET RTC')));
-async function waitForReply(since) {
+async function waitForReply(since, limit = REPLY_TIMEOUT_MS) {
   const t0 = Date.now();
-  while (isConnected() && lastRxAt < since && Date.now() - t0 < REPLY_TIMEOUT_MS) await sleep(100);
+  while (isConnected() && lastRxAt < since && Date.now() - t0 < limit) await sleep(100);
   if (lastRxAt < since) return false;
   while (isConnected() && Date.now() - lastRxAt < REPLY_QUIET_MS) await sleep(100);
   return true;
@@ -668,7 +684,7 @@ async function pump() {
       await writeChunks(cmd + termChars());
       lastSent = Date.now();
       if (expectsReply(cmd)) {
-        const got = await waitForReply(sentAt);
+        const got = await waitForReply(sentAt, cmd.startsWith('SET RTC') ? 25000 : REPLY_TIMEOUT_MS); // the RAPS can take 15 s or more over a clock change
         if (!got && isConnected()) {
           if (!retry && /^(GET|STATUS)/.test(cmd)) {
             log('info', `No reply to "${cmd}". Trying once more…`);
@@ -865,6 +881,7 @@ function jobSendNext() {
   if (!job) return;
   if (!job.items.length) { jobFinish(); return; }
   const [k, v] = job.items.shift();
+  (job.applied = job.applied || []).push([k, v]);
   job.phase = 'sent';
   log('info', `Applying ${k} = ${v} (${job.total - job.items.length} of ${job.total})`);
   if (!send(`SET ${k} ${v}`)) { jobFail('Not connected.'); return; }
@@ -895,11 +912,13 @@ function jobOnHello() {
   if (job && job.phase === 'waitReady') { job.phase = 'ready'; jobSendNext(); }
 }
 function jobFinish() {
-  log('info', `All ${job.total} change(s) applied.`);
+  log('info', `All ${job.total} change(s) applied. Reading them back to check…`);
+  const applied = job.applied || [];
   job = null;
   clearNewValues();
   resetConfigureButton();
-  readAll();
+  send('STATUS');
+  applied.forEach(([k, v]) => { expected[k] = v; send('GET ' + k); });
 }
 function jobFail(msg) {
   if (!job) return;
